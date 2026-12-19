@@ -36,6 +36,15 @@ header {
   gap: 13px;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-left: auto;
+}
+
 .logo {
   width: 50px;
   height: 50px;
