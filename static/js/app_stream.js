@@ -1103,6 +1103,25 @@ function runScan() {
 
                 return;
             }
+
+            if (
+                data.type ===
+                "error"
+            ) {
+
+                finishScan(
+                    button,
+                    source
+                );
+
+                toast(
+                    data.message
+                    ||
+                    "Scanner failed."
+                );
+
+                return;
+            }
         };
 
 

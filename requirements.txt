@@ -7,3 +7,5 @@ gunicorn==23.0.0
 pandas
 requests
 beautifulsoup4
+growwapi>=1.5.0,<2
+pyotp

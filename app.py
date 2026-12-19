@@ -2,7 +2,6 @@ import os
 import io
 import csv
 import json
-import time
 from datetime import datetime, date
 
 import pymysql
@@ -19,10 +18,16 @@ from flask import (
 
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import or_
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import SQLAlchemyError
 from openpyxl import Workbook, load_workbook
 from dotenv import load_dotenv
 
-from services.scanner import run_scan, scan_stock
+from services.scanner_provider import (
+    ScannerAPIError,
+    get_scanner_provider,
+    run_selected_scan,
+)
 
 
 # ============================================================
@@ -45,85 +50,48 @@ load_dotenv(ENV_FILE)
 # DATABASE SETTINGS
 # ============================================================
 
-# DB_NAME = os.getenv(
-#     "MYSQL_DATABASE",
-#     "stock_breakout3"
-# )
-
-# DB_USER = os.getenv(
-#     "MYSQL_USER",
-#     "root"
-# )
-
-# DB_PASSWORD = os.getenv(
-#     "MYSQL_PASSWORD",
-#     ""
-# )
-
-# DB_HOST = os.getenv(
-#     "MYSQL_HOST",
-#     "127.0.0.1"
-# )
-
-# DB_PORT = int(
-#     os.getenv(
-#         "MYSQL_PORT",
-#         "3306"
-#     )
-# )
-
-
-# ==================================
-# DATABASE CONFIGURATION
-# ==================================
-
-# Railway MySQL uses:
-# MYSQLDATABASE
-# MYSQLUSER
-# MYSQLPASSWORD
-# MYSQLHOST
-# MYSQLPORT
-
-# Local .env can still use:
-# MYSQL_DATABASE
-# MYSQL_USER
-# MYSQL_PASSWORD
-# MYSQL_HOST
-# MYSQL_PORT
-
-# ============================================================
-# DATABASE SETTINGS
-# ============================================================
+MYSQL_URL = (
+    make_url(os.getenv("MYSQL_URL"))
+    if os.getenv("MYSQL_URL")
+    else None
+)
 
 DB_NAME = (
     os.getenv("MYSQL_DATABASE")
     or os.getenv("MYSQLDATABASE")
+    or (MYSQL_URL.database if MYSQL_URL else None)
     or "stock_breakout3"
 )
 
 DB_USER = (
     os.getenv("MYSQL_USER")
     or os.getenv("MYSQLUSER")
+    or (MYSQL_URL.username if MYSQL_URL else None)
     or "root"
 )
 
 DB_PASSWORD = (
     os.getenv("MYSQL_PASSWORD")
     or os.getenv("MYSQLPASSWORD")
+    or os.getenv("MYSQL_ROOT_PASSWORD")
+    or (MYSQL_URL.password if MYSQL_URL else None)
     or ""
 )
 
 DB_HOST = (
     os.getenv("MYSQL_HOST")
     or os.getenv("MYSQLHOST")
+    or (MYSQL_URL.host if MYSQL_URL else None)
     or "127.0.0.1"
 )
 
 DB_PORT = int(
     os.getenv("MYSQL_PORT")
     or os.getenv("MYSQLPORT")
+    or (MYSQL_URL.port if MYSQL_URL and MYSQL_URL.port else None)
     or "3306"
 )
+
 
 # ============================================================
 # DIAGNOSTIC
@@ -236,10 +204,23 @@ app = Flask(__name__)
 app.config[
     "SQLALCHEMY_DATABASE_URI"
 ] = (
-    "mysql+pymysql://"
-    f"{DB_USER}:{DB_PASSWORD}"
-    f"@{DB_HOST}:{DB_PORT}"
-    f"/{DB_NAME}"
+    MYSQL_URL.set(
+        drivername="mysql+pymysql",
+        username=DB_USER,
+        password=DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT,
+        database=DB_NAME,
+    )
+    if MYSQL_URL
+    else URL.create(
+        "mysql+pymysql",
+        username=DB_USER,
+        password=DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT,
+        database=DB_NAME,
+    )
 )
 
 app.config[
@@ -297,7 +278,7 @@ class StockMaster(db.Model):
         nullable=False
     )
 
-    # Google Finance current price
+    # Current price from the selected scanner provider
     current_price = db.Column(
         db.Numeric(14, 2),
         nullable=True
@@ -333,15 +314,8 @@ class StockMaster(db.Model):
         onupdate=datetime.utcnow
     )
 
-    __table_args__ = (
 
-        db.UniqueConstraint(
-            "symbol",
-            "exchange",
-            name="uq_symbol_exchange"
-        ),
 
-    )
 
 
 # ============================================================
@@ -721,9 +695,14 @@ def get_filtered_query():
 
 @app.get("/")
 def index():
+    price_source = {
+        "groww": "Groww API",
+        "kite": "Kite Connect",
+    }.get(get_scanner_provider(), "Unknown")
 
     return render_template(
-        "index.html"
+        "index.html",
+        price_source=price_source
     )
 
 
@@ -1063,17 +1042,28 @@ def run_breakout_scan_stream():
             "category": category or "ALL"
         }) + "\n\n"
 
+        try:
+            scan_result = run_selected_scan(selected_stocks)
+            db.session.commit()
+        except ScannerAPIError as error:
+            app.logger.error("Scanner failed: %s", error)
+            yield "data: " + json.dumps({
+                "type": "error",
+                "message": str(error)
+            }) + "\n\n"
+            return
+        except SQLAlchemyError:
+            db.session.rollback()
+            app.logger.exception("Failed to save scanner prices")
+            yield "data: " + json.dumps({
+                "type": "error",
+                "message": "Live prices were fetched but could not be saved."
+            }) + "\n\n"
+            return
+
         for index, stock in enumerate(selected_stocks, start=1):
 
-            result = scan_stock(stock)
-
-            try:
-                # Save the current price immediately after this stock is fetched.
-                db.session.commit()
-            except Exception as error:
-                db.session.rollback()
-                result["status"] = "ERROR"
-                result["error"] = str(error)
+            result = scan_result["results"][stock.id]
 
             # Keep only the latest scan in memory; no scan table is used.
             results[stock.id] = result
@@ -1102,9 +1092,6 @@ def run_breakout_scan_stream():
                     "errors": errors
                 }
             }) + "\n\n"
-
-            # Keep the same delay used by the working scanner.
-            time.sleep(2)
 
         yield "data: " + json.dumps({
             "type": "complete",
@@ -1226,9 +1213,22 @@ def run_breakout_scan():
     # RUN SCANNER
     # --------------------------------------------------------
 
-    result = run_scan(
-        selected_stocks
-    )
+    try:
+        result = run_selected_scan(selected_stocks)
+        db.session.commit()
+    except ScannerAPIError as error:
+        app.logger.error("Scanner failed: %s", error)
+        return jsonify({
+            "success": False,
+            "message": str(error)
+        }), 503
+    except SQLAlchemyError:
+        db.session.rollback()
+        app.logger.exception("Failed to save scanner prices")
+        return jsonify({
+            "success": False,
+            "message": "Live prices were fetched but could not be saved."
+        }), 500
 
     # --------------------------------------------------------
     # Store latest scan results only in memory.
@@ -1771,50 +1771,26 @@ def delete_stock(stock_id):
 def upload_file():
 
     uploaded_file = (
-        request.files.get(
-            "file"
-        )
+        request.files.get("file")
     )
 
     if not uploaded_file:
-
         return jsonify({
-
-            "success":
-                False,
-
-            "message":
-                "Please select a file."
-
+            "success": False,
+            "message": "Please select a file."
         }), 400
 
     filename = (
-        uploaded_file.filename
-        or ""
+        uploaded_file.filename or ""
     ).lower()
 
     if not (
-
-        filename.endswith(
-            ".xlsx"
-        )
-
-        or
-
-        filename.endswith(
-            ".csv"
-        )
-
+        filename.endswith(".xlsx")
+        or filename.endswith(".csv")
     ):
-
         return jsonify({
-
-            "success":
-                False,
-
-            "message":
-                "Only XLSX and CSV files are supported."
-
+            "success": False,
+            "message": "Only XLSX and CSV files are supported."
         }), 400
 
     try:
@@ -1825,38 +1801,24 @@ def upload_file():
         # EXCEL
         # ====================================================
 
-        if filename.endswith(
-            ".xlsx"
-        ):
+        if filename.endswith(".xlsx"):
 
             workbook = load_workbook(
-
                 uploaded_file,
-
                 read_only=True,
-
                 data_only=True
-
             )
 
-            worksheet = (
-                workbook.active
-            )
+            worksheet = workbook.active
 
             values = list(
                 worksheet.values
             )
 
             if not values:
-
                 return jsonify({
-
-                    "success":
-                        False,
-
-                    "message":
-                        "Excel file is empty."
-
+                    "success": False,
+                    "message": "Excel file is empty."
                 }), 400
 
             headers = []
@@ -1870,41 +1832,29 @@ def upload_file():
                 header = (
                     header
                     .lower()
-                    .replace(
-                        "\n",
-                        " "
-                    )
+                    .replace("\n", " ")
                     .strip()
                 )
 
-                headers.append(
-                    header
-                )
+                headers.append(header)
 
             for row_number, row_values in enumerate(
-
                 values[1:],
-
                 start=2
-
             ):
 
                 row = dict(
-
                     zip(
                         headers,
                         row_values
                     )
-
                 )
 
                 rows.append(
-
                     (
                         row_number,
                         row
                     )
-
                 )
 
         # ====================================================
@@ -1913,14 +1863,9 @@ def upload_file():
 
         else:
 
-            text_file = (
-                io.TextIOWrapper(
-
-                    uploaded_file.stream,
-
-                    encoding="utf-8-sig"
-
-                )
+            text_file = io.TextIOWrapper(
+                uploaded_file.stream,
+                encoding="utf-8-sig"
             )
 
             reader = csv.DictReader(
@@ -1928,11 +1873,8 @@ def upload_file():
             )
 
             for row_number, row in enumerate(
-
                 reader,
-
                 start=2
-
             ):
 
                 cleaned = {}
@@ -1940,52 +1882,35 @@ def upload_file():
                 for key, value in row.items():
 
                     cleaned[
-                        clean_string(
-                            key
-                        )
+                        clean_string(key)
                         .lower()
                         .strip()
                     ] = value
 
                 rows.append(
-
                     (
                         row_number,
                         cleaned
                     )
-
                 )
 
         # ====================================================
         # COLUMN HELPER
         # ====================================================
 
-        def get_value(
-            row,
-            *names
-        ):
+        def get_value(row, *names):
 
             for name in names:
 
                 normalized = (
-
-                    clean_string(
-                        name
-                    )
+                    clean_string(name)
                     .lower()
-                    .replace(
-                        "\n",
-                        " "
-                    )
+                    .replace("\n", " ")
                     .strip()
-
                 )
 
                 if normalized in row:
-
-                    return row[
-                        normalized
-                    ]
+                    return row[normalized]
 
             return None
 
@@ -1994,16 +1919,43 @@ def upload_file():
         # ====================================================
 
         added = 0
-        updated = 0
         skipped = 0
-
         errors = []
 
         # ====================================================
         # PROCESS ROWS
+        #
+        # IMPORTANT:
+        # NO DUPLICATE CHECK.
+        #
+        # Every valid row is INSERTED as a NEW record.
+        #
+        # A row is skipped ONLY when:
+        #   1. Date is blank
+        #   2. Symbol is blank
+        #   3. BreakOut Level is blank
         # ====================================================
 
         for row_number, row in rows:
+
+            # ------------------------------------------------
+            # CHECK WHETHER ENTIRE ROW IS BLANK
+            # ------------------------------------------------
+
+            if not any(
+                value is not None
+                and str(value).strip() != ""
+                for value in row.values()
+            ):
+                skipped += 1
+
+                errors.append({
+                    "row": row_number,
+                    "symbol": "",
+                    "error": "Entire row is blank"
+                })
+
+                continue
 
             try:
 
@@ -2011,17 +1963,66 @@ def upload_file():
                 # SYMBOL
                 # ------------------------------------------------
 
+                symbol_value = get_value(
+                    row,
+                    "symbol"
+                )
+
                 symbol = clean_string(
-
-                    get_value(
-                        row,
-                        "symbol"
-                    )
-
+                    symbol_value
                 ).upper()
 
-                # Completely blank row
                 if not symbol:
+
+                    skipped += 1
+
+                    errors.append({
+                        "row": row_number,
+                        "symbol": "",
+                        "error": "Symbol is blank"
+                    })
+
+                    continue
+
+                # ------------------------------------------------
+                # DATE
+                # ------------------------------------------------
+
+                date_value = get_value(
+                    row,
+                    "date"
+                )
+
+                if (
+                    date_value is None
+                    or str(date_value).strip() == ""
+                ):
+
+                    skipped += 1
+
+                    errors.append({
+                        "row": row_number,
+                        "symbol": symbol,
+                        "error": "Date is blank"
+                    })
+
+                    continue
+
+                try:
+
+                    stock_date = parse_date(
+                        date_value
+                    )
+
+                except Exception as date_error:
+
+                    skipped += 1
+
+                    errors.append({
+                        "row": row_number,
+                        "symbol": symbol,
+                        "error": str(date_error)
+                    })
 
                     continue
 
@@ -2030,52 +2031,79 @@ def upload_file():
                 # ------------------------------------------------
 
                 exchange = clean_string(
-
                     get_value(
                         row,
                         "exchange"
                     )
-
                     or "NSE"
-
                 ).upper()
 
                 # ------------------------------------------------
-                # DATE
+                # STOCK NAME
                 # ------------------------------------------------
 
-                stock_date = parse_date(
-
+                stock_name = clean_string(
                     get_value(
                         row,
-                        "date"
+                        "stocks",
+                        "stock",
+                        "stock name",
+                        "stock_name"
+                    )
+                )
+
+                # ------------------------------------------------
+                # BREAKOUT LEVEL
+                # ------------------------------------------------
+
+                breakout_value = get_value(
+                    row,
+                    "breakout level",
+                    "breakout_level",
+                    "breakout"
+                )
+
+                if (
+                    breakout_value is None
+                    or str(breakout_value).strip() == ""
+                ):
+
+                    skipped += 1
+
+                    errors.append({
+                        "row": row_number,
+                        "symbol": symbol,
+                        "error": "BreakOut Level is blank"
+                    })
+
+                    continue
+
+                try:
+
+                    breakout_level = parse_required_float(
+                        breakout_value,
+                        "BreakOut Level",
+                        row_number
                     )
 
-                )
+                except Exception as breakout_error:
+
+                    skipped += 1
+
+                    errors.append({
+                        "row": row_number,
+                        "symbol": symbol,
+                        "error": str(breakout_error)
+                    })
+
+                    continue
 
                 # ------------------------------------------------
                 # STOCK NAME
                 #
-                # Supports your "Stocks" column.
+                # Database requires this field.
+                # Keep the existing behavior for valid rows.
                 # ------------------------------------------------
-
-                stock_name = clean_string(
-
-                    get_value(
-
-                        row,
-
-                        "stocks",
-
-                        "stock",
-
-                        "stock name",
-
-                        "stock_name"
-
-                    )
-
-                )
 
                 if not stock_name:
 
@@ -2084,93 +2112,35 @@ def upload_file():
                     )
 
                 # ------------------------------------------------
-                # BREAKOUT LEVEL
-                # ------------------------------------------------
-
-                breakout_level = (
-
-                    parse_required_float(
-
-                        get_value(
-
-                            row,
-
-                            "breakout level",
-
-                            "breakout_level",
-
-                            "breakout"
-
-                        ),
-
-                        "BreakOut Level",
-
-                        row_number
-
-                    )
-
-                )
-
-                # ------------------------------------------------
                 # STOP LOSS
+                #
+                # Database column is NOT NULL.
                 # ------------------------------------------------
 
-                stoploss = (
-
-                    parse_required_float(
-
-                        get_value(
-
-                            row,
-
-                            "stoploss",
-
-                            "stop loss",
-
-                            "stop_loss"
-
-                        ),
-
-                        "StopLoss",
-
-                        row_number
-
-                    )
-
+                stoploss = parse_required_float(
+                    get_value(
+                        row,
+                        "stoploss",
+                        "stop loss",
+                        "stop_loss"
+                    ),
+                    "StopLoss",
+                    row_number
                 )
 
                 # ------------------------------------------------
                 # CURRENT PRICE
-                #
-                # OPTIONAL
-                #
-                # Your Stocks.xlsx does not have this.
                 # ------------------------------------------------
 
-                current_price_value = (
-
-                    get_value(
-
-                        row,
-
-                        "current price",
-
-                        "current_price",
-
-                        "currentprice"
-
-                    )
-
+                current_price_value = get_value(
+                    row,
+                    "current price",
+                    "current_price",
+                    "currentprice"
                 )
 
-                current_price = (
-
-                    parse_optional_float(
-
-                        current_price_value
-
-                    )
-
+                current_price = parse_optional_float(
+                    current_price_value
                 )
 
                 # ------------------------------------------------
@@ -2178,21 +2148,13 @@ def upload_file():
                 # ------------------------------------------------
 
                 youtuber = clean_string(
-
                     get_value(
-
                         row,
-
                         "you tuber",
-
                         "youtuber",
-
                         "youtube",
-
                         "you_tuber"
-
                     )
-
                 )
 
                 # ------------------------------------------------
@@ -2200,15 +2162,10 @@ def upload_file():
                 # ------------------------------------------------
 
                 advisor = clean_string(
-
                     get_value(
-
                         row,
-
                         "advisor"
-
                     )
-
                 )
 
                 # ------------------------------------------------
@@ -2216,201 +2173,92 @@ def upload_file():
                 # ------------------------------------------------
 
                 category = clean_string(
-
                     get_value(
-
                         row,
-
                         "category"
-
                     )
-
                 )
 
                 if not category:
-
                     category = "Breakouts"
 
-                # ------------------------------------------------
-                # FIND EXISTING STOCK
-                # ------------------------------------------------
+                # =================================================
+                # ALWAYS INSERT
+                #
+                # NO EXISTING STOCK LOOKUP.
+                # NO DUPLICATE FILTER.
+                #
+                # Same symbol + same date is allowed.
+                # Same symbol + same date + same breakout is allowed.
+                # =================================================
 
-                stock = (
-
-                    StockMaster.query
-
-                    .filter_by(
-
-                        symbol=symbol,
-
-                        exchange=exchange
-
-                    )
-
-                    .first()
-
+                stock = StockMaster(
+                    date=stock_date,
+                    symbol=symbol,
+                    stock_name=stock_name,
+                    exchange=exchange,
+                    breakout_level=breakout_level,
+                    stoploss=stoploss,
+                    current_price=current_price,
+                    youtuber=youtuber,
+                    advisor=advisor,
+                    category=category
                 )
 
-                # =================================================
-                # INSERT
-                # =================================================
+                db.session.add(stock)
 
-                if stock is None:
+                # Flush this row so a database error is caught
+                # for this row instead of affecting the whole batch.
+                db.session.flush()
+                db.session.commit()
 
-                    stock = StockMaster(
-
-                        date=stock_date,
-
-                        symbol=symbol,
-
-                        stock_name=stock_name,
-
-                        exchange=exchange,
-
-                        breakout_level=
-                            breakout_level,
-
-                        stoploss=
-                            stoploss,
-
-                        current_price=
-                            current_price,
-
-                        youtuber=
-                            youtuber,
-
-                        advisor=
-                            advisor,
-
-                        category=
-                            category
-
-                    )
-
-                    db.session.add(
-                        stock
-                    )
-
-                    added += 1
-
-                # =================================================
-                # UPDATE
-                # =================================================
-
-                else:
-
-                    stock.date = (
-                        stock_date
-                    )
-
-                    stock.stock_name = (
-                        stock_name
-                    )
-
-                    stock.exchange = (
-                        exchange
-                    )
-
-                    stock.breakout_level = (
-                        breakout_level
-                    )
-
-                    stock.stoploss = (
-                        stoploss
-                    )
-
-                    # IMPORTANT:
-                    #
-                    # If Current Price is not present
-                    # in Excel, preserve existing DB price.
-                    #
-
-                    if current_price is not None:
-
-                        stock.current_price = (
-                            current_price
-                        )
-
-                    stock.youtuber = (
-                        youtuber
-                    )
-
-                    stock.advisor = (
-                        advisor
-                    )
-
-                    stock.category = (
-                        category
-                    )
-
-                    stock.updated_at = (
-                        datetime.utcnow()
-                    )
-
-                    updated += 1
+                added += 1
 
             except Exception as row_error:
+
+                # Roll back only the current transaction state.
+                # No valid rows already flushed are discarded because
+                # each row is committed separately below.
+                db.session.rollback()
 
                 skipped += 1
 
                 errors.append({
-
-                    "row":
-                        row_number,
-
-                    "symbol":
-                        clean_string(
-
-                            get_value(
-                                row,
-                                "symbol"
-                            )
-
-                        ),
-
-                    "error":
-                        str(
-                            row_error
+                    "row": row_number,
+                    "symbol": clean_string(
+                        get_value(
+                            row,
+                            "symbol"
                         )
-
+                    ).upper(),
+                    "error": str(row_error)
                 })
 
         # ====================================================
-        # SAVE
+        # NOTE:
+        # Because rows are committed individually below, there
+        # is no final batch commit here.
         # ====================================================
 
-        db.session.commit()
-
-        # Clear old scan results because
-        # master data changed.
-        app.config[
-            "LIVE_RESULTS"
-        ] = {}
+        app.config["LIVE_RESULTS"] = {}
 
         return jsonify({
 
-            "success":
-                True,
+            "success": True,
 
-            "added":
-                added,
+            "added": added,
 
-            "updated":
-                updated,
+            "updated": 0,
 
-            "skipped":
-                skipped,
+            "skipped": skipped,
 
-            "errors":
-                errors,
+            "errors": errors,
 
-            "message":
-                (
-                    f"Upload completed. "
-                    f"{added} added, "
-                    f"{updated} updated, "
-                    f"{skipped} skipped."
-                )
+            "message": (
+                f"Upload completed. "
+                f"{added} inserted, "
+                f"{skipped} skipped."
+            )
 
         })
 
@@ -2420,11 +2268,9 @@ def upload_file():
 
         return jsonify({
 
-            "success":
-                False,
+            "success": False,
 
-            "message":
-                f"Upload failed: {error}"
+            "message": f"Upload failed: {error}"
 
         }), 400
 

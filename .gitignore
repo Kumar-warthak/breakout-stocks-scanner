@@ -9,5 +9,6 @@ __pycache__/
 venv/
 
 *.log
+groww_test_output.txt
 
 .DS_Store
