@@ -3,6 +3,7 @@ import io
 import csv
 import json
 from datetime import datetime, date
+from urllib.parse import urlparse
 
 import pymysql
 
@@ -94,100 +95,51 @@ DB_PORT = int(
 
 
 # ============================================================
-# DIAGNOSTIC
+# DATABASE DIAGNOSTIC
 # ============================================================
 
 print("")
 print("=" * 60)
 print("STOCK BREAKOUT 3")
 print("=" * 60)
+
 print(
     "ENV FILE       :",
     ENV_FILE
 )
+
 print(
     "ENV EXISTS     :",
     os.path.exists(ENV_FILE)
 )
+
 print(
     "MYSQL HOST     :",
     DB_HOST
 )
+
 print(
     "MYSQL USER     :",
     DB_USER
 )
+
 print(
     "MYSQL DATABASE :",
     DB_NAME
 )
+
+print(
+    "MYSQL PORT     :",
+    DB_PORT
+)
+
 print(
     "PASSWORD LOADED:",
     bool(DB_PASSWORD)
 )
+
 print("=" * 60)
 print("")
-
-
-# ============================================================
-# CREATE MYSQL DATABASE
-# ============================================================
-
-def ensure_database():
-
-    connection = None
-
-    try:
-
-        connection = pymysql.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            charset="utf8mb4",
-            autocommit=True
-        )
-
-        with connection.cursor() as cursor:
-
-            cursor.execute(
-                f"""
-                CREATE DATABASE IF NOT EXISTS
-                `{DB_NAME}`
-                CHARACTER SET utf8mb4
-                COLLATE utf8mb4_unicode_ci
-                """
-            )
-
-        print(
-            f"MySQL database ready: {DB_NAME}"
-        )
-
-    except Exception as error:
-
-        print("")
-        print("=" * 60)
-        print("MYSQL CONNECTION ERROR")
-        print("=" * 60)
-        print(error)
-        print("")
-        print(
-            "Check MYSQL_USER and MYSQL_PASSWORD "
-            "in your .env file."
-        )
-        print("=" * 60)
-        print("")
-
-        raise
-
-    finally:
-
-        if connection:
-
-            connection.close()
-
-
-ensure_database()
 
 
 # ============================================================
@@ -227,6 +179,17 @@ app.config[
     "SQLALCHEMY_TRACK_MODIFICATIONS"
 ] = False
 
+# Connection pool settings
+app.config[
+    "SQLALCHEMY_ENGINE_OPTIONS"
+] = {
+    "pool_pre_ping": True,
+    "pool_recycle": 280,
+    "pool_timeout": 30,
+    "pool_size": 5,
+    "max_overflow": 10
+}
+
 
 db = SQLAlchemy(app)
 
@@ -244,7 +207,6 @@ class StockMaster(db.Model):
         primary_key=True
     )
 
-    # Date stock was entered
     date = db.Column(
         db.Date,
         nullable=False,
@@ -316,19 +278,83 @@ class StockMaster(db.Model):
 
 
 
-
-
 # ============================================================
-# CREATE TABLE
+# DATABASE INITIALIZATION
 # ============================================================
 
-with app.app_context():
+_db_initialized = False
 
-    db.create_all()
 
-    print(
-        "MySQL table ready: stock_master"
-    )
+def initialize_database():
+
+    global _db_initialized
+
+    if _db_initialized:
+
+        return True
+
+    try:
+
+        with app.app_context():
+
+            db.create_all()
+
+        print("")
+        print("=" * 60)
+        print("MYSQL DATABASE READY")
+        print("=" * 60)
+
+        print(
+            "MYSQL HOST     :",
+            DB_HOST
+        )
+
+        print(
+            "MYSQL USER     :",
+            DB_USER
+        )
+
+        print(
+            "MYSQL DATABASE :",
+            DB_NAME
+        )
+
+        print(
+            "MYSQL PORT     :",
+            DB_PORT
+        )
+
+        print(
+            "TABLE          :",
+            "stock_master"
+        )
+
+        print("=" * 60)
+        print("")
+
+        _db_initialized = True
+
+        return True
+
+    except Exception as error:
+
+        print("")
+        print("=" * 60)
+        print("MYSQL TABLE INITIALIZATION ERROR")
+        print("=" * 60)
+        print(error)
+        print("=" * 60)
+        print("")
+
+        return False
+
+
+@app.before_request
+def _ensure_database_ready():
+
+    if not _db_initialized:
+
+        initialize_database()
 
 
 # ============================================================
@@ -511,8 +537,6 @@ def stock_to_dict(
         )
     )
 
-    # If scanner did not return a live
-    # price, use stored DB price.
     if current_price is None:
 
         if stock.current_price is not None:
@@ -527,8 +551,6 @@ def stock_to_dict(
         )
     )
 
-    # Calculate from stored current price
-    # if scanner result is unavailable.
     if (
         percent_diff is None
         and current_price is not None
@@ -566,7 +588,7 @@ def stock_to_dict(
 
         elif (
             float(current_price)
-            > float(stock.breakout_level)
+            >= float(stock.breakout_level)
         ):
 
             status = "YES"
@@ -948,15 +970,7 @@ def get_stats():
             len(rows),
 
         "stocks_scanned":
-            sum(
-
-                item["current_price"]
-                is not None
-
-                for item
-                in items
-
-            ),
+             len(live_results),
 
         "breakout_stocks":
             len(
@@ -994,53 +1008,76 @@ def get_stats():
 
 
 # ============================================================
-# LIVE RUN SCAN (SERVER-SENT EVENTS)
+# LIVE RUN SCAN - SERVER SENT EVENTS
 # ============================================================
 
 @app.get("/api/run-scan-stream")
 def run_breakout_scan_stream():
 
     category = clean_string(
-        request.args.get("category", "")
+        request.args.get(
+            "category",
+            ""
+        )
     )
 
     query = StockMaster.query
 
     if category:
+
         query = query.filter(
-            StockMaster.category == category
+            StockMaster.category
+            == category
         )
 
     selected_stocks = (
         query
-        .order_by(StockMaster.symbol.asc())
+        .order_by(
+            StockMaster.symbol.asc()
+        )
         .all()
     )
 
     if not selected_stocks:
+
         return jsonify({
-            "success": False,
-            "message": "No stocks found for the selected category."
+
+            "success":
+                False,
+
+            "message":
+                "No stocks found for the selected category."
+
         }), 400
 
     @stream_with_context
     def generate():
 
-        total = len(selected_stocks)
+        total = len(
+            selected_stocks
+        )
+
         results = {}
+
         scanned = 0
         breakouts = 0
         not_found = 0
         errors = 0
 
-        # A new scan always starts with an empty latest-run result.
-        app.config["LIVE_RESULTS"] = {}
+        app.config[
+            "LIVE_RESULTS"
+        ] = {}
 
-        yield "data: " + json.dumps({
-            "type": "start",
-            "total": total,
-            "category": category or "ALL"
-        }) + "\n\n"
+        yield (
+            "data: "
+            + json.dumps({
+
+                "type": "start",
+                "total": total,
+                "category": category or "ALL"
+            })
+            + "\n\n"
+        )
 
         try:
             scan_result = run_selected_scan(selected_stocks)
@@ -1065,33 +1102,109 @@ def run_breakout_scan_stream():
 
             result = scan_result["results"][stock.id]
 
-            # Keep only the latest scan in memory; no scan table is used.
-            results[stock.id] = result
-            app.config["LIVE_RESULTS"] = results.copy()
+                result = {
 
-            if result.get("current_price") is not None:
-                scanned += 1
+                    "status":
+                        "ERROR",
 
-            if result.get("status") == "YES":
+                    "error":
+                        str(error)
+
+                }
+
+            results[
+                stock.id
+            ] = result
+
+            app.config[
+                "LIVE_RESULTS"
+            ] = results.copy()
+
+            #if result.get(
+             #   "current_price"
+            #) is not None:
+
+            scanned += 1
+
+            if result.get(
+                "status"
+            ) == "YES":
+
                 breakouts += 1
-            elif result.get("status") == "NOT FOUND":
+
+            elif result.get(
+                "status"
+            ) == "NOT FOUND":
+
                 not_found += 1
-            elif result.get("status") == "ERROR":
+
+            elif result.get(
+                "status"
+            ) == "ERROR":
+
                 errors += 1
 
-            # Send this stock immediately. Frontend decides whether to display it.
-            yield "data: " + json.dumps({
-                "type": "stock",
-                "index": index,
-                "total": total,
-                "result": result,
+            yield (
+                "data: "
+                + json.dumps({
+
+                    "type":
+                        "stock",
+
+                    "index":
+                        index,
+
+                    "total":
+                        total,
+
+                    "result":
+                        result,
+
+                    "summary": {
+
+                        "scanned":
+                            scanned,
+
+                        "breakouts":
+                            breakouts,
+
+                        "not_found":
+                            not_found,
+
+                        "errors":
+                            errors
+                    }
+
+                })
+                + "\n\n"
+            )
+
+       
+
+        yield (
+            "data: "
+            + json.dumps({
+
+                "type":
+                    "complete",
+
+                "total":
+                    total,
+
                 "summary": {
-                    "scanned": scanned,
-                    "breakouts": breakouts,
-                    "not_found": not_found,
-                    "errors": errors
+
+                    "scanned":
+                        scanned,
+
+                    "breakouts":
+                        breakouts,
+
+                    "not_found":
+                        not_found,
+
+                    "errors":
+                        errors
                 }
-            }) + "\n\n"
 
         yield "data: " + json.dumps({
             "type": "complete",
@@ -1105,13 +1218,24 @@ def run_breakout_scan_stream():
         }) + "\n\n"
 
     return Response(
+
         generate(),
+
         mimetype="text/event-stream",
+
         headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive"
+
+            "Cache-Control":
+                "no-cache",
+
+            "X-Accel-Buffering":
+                "no",
+
+            "Connection":
+                "keep-alive"
+
         }
+
     )
 
 
@@ -1133,10 +1257,6 @@ def run_breakout_scan():
 
     query = StockMaster.query
 
-    # --------------------------------------------------------
-    # CATEGORY FILTER
-    # --------------------------------------------------------
-
     if category:
 
         query = query.filter(
@@ -1145,13 +1265,6 @@ def run_breakout_scan():
             == category
 
         )
-
-    # --------------------------------------------------------
-    # GET ALL STOCKS
-    #
-    # No pagination here.
-    # IMPORTANT: scan ALL selected stocks.
-    # --------------------------------------------------------
 
     selected_stocks = (
 
@@ -1171,10 +1284,7 @@ def run_breakout_scan():
                 False,
 
             "message":
-                (
-                    "No stocks found "
-                    "for the selected category."
-                ),
+                "No stocks found for the selected category.",
 
             "stocks_scanned":
                 0,
@@ -1202,16 +1312,12 @@ def run_breakout_scan():
 
     print(
         "Stocks selected:",
-        len(
-            selected_stocks
-        )
+        len(selected_stocks)
     )
 
     print("=" * 60)
 
-    # --------------------------------------------------------
-    # RUN SCANNER
-    # --------------------------------------------------------
+    try:
 
     try:
         result = run_selected_scan(selected_stocks)
@@ -1230,11 +1336,17 @@ def run_breakout_scan():
             "message": "Live prices were fetched but could not be saved."
         }), 500
 
-    # --------------------------------------------------------
-    # Store latest scan results only in memory.
-    #
-    # No scan table is created.
-    # --------------------------------------------------------
+    except Exception as error:
+
+        return jsonify({
+
+            "success":
+                False,
+
+            "message":
+                str(error)
+
+        }), 500
 
     app.config[
         "LIVE_RESULTS"
@@ -1242,10 +1354,6 @@ def run_breakout_scan():
         "results",
         {}
     )
-
-    # --------------------------------------------------------
-    # Return summary
-    # --------------------------------------------------------
 
     return jsonify({
 
@@ -1329,10 +1437,6 @@ def create_stock():
 
         ).upper()
 
-        # ----------------------------------------------------
-        # DUPLICATE CHECK
-        # ----------------------------------------------------
-
         existing = (
 
             StockMaster.query
@@ -1363,10 +1467,6 @@ def create_stock():
                     )
 
             }), 400
-
-        # ----------------------------------------------------
-        # CREATE
-        # ----------------------------------------------------
 
         stock = StockMaster(
 
@@ -1541,10 +1641,6 @@ def update_stock(stock_id):
 
         ).upper()
 
-        # ----------------------------------------------------
-        # DUPLICATE CHECK
-        # ----------------------------------------------------
-
         duplicate = (
 
             StockMaster.query
@@ -1580,10 +1676,6 @@ def update_stock(stock_id):
                     )
 
             }), 400
-
-        # ----------------------------------------------------
-        # UPDATE
-        # ----------------------------------------------------
 
         stock.date = parse_date(
 
@@ -1633,8 +1725,6 @@ def update_stock(stock_id):
 
         )
 
-        # Current price is editable,
-        # but can be blank.
         stock.current_price = (
 
             parse_optional_float(
@@ -2294,40 +2384,41 @@ def download_excel():
     workbook = Workbook()
 
     worksheet = workbook.active
+
     worksheet.title = "Breakout Stocks"
 
-    # --------------------------------------------------
-    # EXCEL HEADER
-    # --------------------------------------------------
-
     worksheet.append([
-        "Date",
-        "Symbol",
-        "Stocks",
-        "Exchange",
-        "BreakOut Level",
-        "StopLoss",
-        "Current Price",
-        "You Tuber",
-        "Advisor",
-        "Category"
-    ])
 
-    # --------------------------------------------------
-    # ONLY EXPORT BREAKOUT = YES
-    #
-    # YES means:
-    # Current Price >= BreakOut Level
-    # --------------------------------------------------
+        "Date",
+
+        "Symbol",
+
+        "Stocks",
+
+        "Exchange",
+
+        "BreakOut Level",
+
+        "StopLoss",
+
+        "Current Price",
+
+        "You Tuber",
+
+        "Advisor",
+
+        "Category"
+
+    ])
 
     for stock in rows:
 
-        # No current price -> cannot determine breakout
         if stock.current_price is None:
+
             continue
 
-        # No breakout level -> cannot determine breakout
         if stock.breakout_level is None:
+
             continue
 
         try:
@@ -2347,20 +2438,13 @@ def download_excel():
 
             continue
 
-        # Avoid invalid breakout level
         if breakout_level <= 0:
-            continue
 
-        # --------------------------------------------------
-        # BREAKOUT = YES
-        # --------------------------------------------------
+            continue
 
         if current_price < breakout_level:
-            continue
 
-        # --------------------------------------------------
-        # ADD ONLY BREAKOUT STOCK
-        # --------------------------------------------------
+            continue
 
         worksheet.append([
 
@@ -2390,13 +2474,11 @@ def download_excel():
 
         ])
 
-    # --------------------------------------------------
-    # SAVE EXCEL
-    # --------------------------------------------------
-
     output = io.BytesIO()
 
-    workbook.save(output)
+    workbook.save(
+        output
+    )
 
     output.seek(0)
 
@@ -2412,7 +2494,9 @@ def download_excel():
             "application/vnd.openxmlformats-"
             "officedocument.spreadsheetml.sheet"
         )
+
     )
+
 
 # ============================================================
 # HEALTH CHECK
@@ -2442,7 +2526,13 @@ def health():
                 "connected",
 
             "stock_count":
-                stock_count
+                stock_count,
+
+            "host":
+                DB_HOST,
+
+            "database_name":
+                DB_NAME
 
         })
 
@@ -2457,7 +2547,10 @@ def health():
                 "error",
 
             "message":
-                str(error)
+                str(error),
+
+            "host":
+                DB_HOST
 
         }), 500
 
@@ -2481,6 +2574,6 @@ if __name__ == "__main__":
 
         ),
 
-        debug=True
+        debug=False
 
     )
