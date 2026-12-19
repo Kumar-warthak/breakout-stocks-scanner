@@ -1102,16 +1102,6 @@ def run_breakout_scan_stream():
 
             result = scan_result["results"][stock.id]
 
-                result = {
-
-                    "status":
-                        "ERROR",
-
-                    "error":
-                        str(error)
-
-                }
-
             results[
                 stock.id
             ] = result
@@ -1179,43 +1169,26 @@ def run_breakout_scan_stream():
                 + "\n\n"
             )
 
-       
-
         yield (
             "data: "
             + json.dumps({
-
                 "type":
                     "complete",
-
                 "total":
                     total,
-
                 "summary": {
-
                     "scanned":
                         scanned,
-
                     "breakouts":
                         breakouts,
-
                     "not_found":
                         not_found,
-
                     "errors":
                         errors
                 }
-
-        yield "data: " + json.dumps({
-            "type": "complete",
-            "total": total,
-            "summary": {
-                "scanned": scanned,
-                "breakouts": breakouts,
-                "not_found": not_found,
-                "errors": errors
-            }
-        }) + "\n\n"
+            })
+            + "\n\n"
+        )
 
     return Response(
 
@@ -1316,8 +1289,6 @@ def run_breakout_scan():
     )
 
     print("=" * 60)
-
-    try:
 
     try:
         result = run_selected_scan(selected_stocks)
